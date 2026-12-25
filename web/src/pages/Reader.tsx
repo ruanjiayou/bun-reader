@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { api, fmtLatest } from "../api";
 import { useConfirm } from "../Confirm";
-import { useBackTo } from "../layers";
+import { useBackTo, useLayerActive } from "../layers";
 import { PRESETS, resolveTheme, splitSentences, usePlayer, voiceTag, dupVoiceNames } from "../player";
 
 interface ContentResp {
@@ -79,13 +79,6 @@ const ICONS: Record<string, React.ReactNode> = {
       <line x1="12" y1="8" x2="12.01" y2="8" />
     </>
   ),
-  listen: (
-    <>
-      <path d="M3 18v-6a9 9 0 0118 0v6" />
-      <path d="M21 19a2 2 0 01-2 2h-1a2 2 0 01-2-2v-3a2 2 0 012-2h3zM3 19a2 2 0 002 2h1a2 2 0 002-2v-3a2 2 0 00-2-2H3z" />
-    </>
-  ),
-  play: <polygon points="6 4 20 12 6 20 6 4" fill="currentColor" stroke="none" />,
 };
 const Icon = ({ name, size = 22 }: { name: string; size?: number }) => (
   <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
@@ -115,19 +108,6 @@ const FloatBtn = ({ icon, title, onClick, active, spinning, style }: { icon: str
     </span>
   </button>
 );
-// 带文字的悬浮胶囊钮（「去朗读页 / 从本页读」），同样带主题自适应半透明底色
-const FloatTextBtn = ({ icon, label, onClick, style }: { icon: string; label: string; onClick: () => void; style?: React.CSSProperties }) => (
-  <button
-    onClick={onClick}
-    title={label}
-    style={style}
-    className="flex items-center gap-1 rounded-full px-2.5 py-1.5 text-xs opacity-85 transition-opacity hover:opacity-100"
-  >
-    <Icon name={icon} size={16} />
-    <span>{label}</span>
-  </button>
-);
-
 // 弹层关闭按钮（目录/换源/设置共用）：移动端「点透」修复——点击卸载弹层后，同一次点按的
 // 合成 click 会落到弹层下方的元素上（目录场景 = 正下方那行章节 → 直接跳章）。
 // touchend 阶段 preventDefault 吞掉合成 click；手位移 >10px 视为滚动收尾，不当作点按。
@@ -456,18 +436,30 @@ export default function Reader() {
     void player.startFrom({ bookId, chapterIdx: idx, ...readerStart(), maximize: false });
   };
 
-  // 「去朗读页」：打开最大化播放页；已有会话直接最大化，否则以当前章暂停就绪
-  const openListenPage = () => {
-    if (player.session) return player.openMax();
-    player.openMax({ bookId, chapterIdx: idx });
-  };
+  // 阅读器顶层时，把「当前选中/可视句」起点注册给全局播放器，
+  // 供左下角悬浮框朗读时展开的「从本页读」按钮实时取用（点击时才读 DOM）
+  const active = useLayerActive();
+  const readerStartRef = useRef(readerStart);
+  readerStartRef.current = readerStart;
+  useEffect(() => {
+    if (!active) {
+      player.setPageOrigin(null);
+      return;
+    }
+    player.setPageOrigin(() => ({ bookId, chapterIdx: idx, ...readerStartRef.current() }));
+    return () => player.setPageOrigin(null);
+  }, [active, bookId, idx, player.setPageOrigin]);
 
-  // 「从本页读」：从当前选中/可视句起播并打开最大化播放页
-  const readFromHere = () => {
-    if (!window.speechSynthesis) return setToast("浏览器不支持语音合成");
-    if (!ch) return;
-    void player.startFrom({ bookId, chapterIdx: idx, ...readerStart(), maximize: true });
-  };
+  // 阅读器工具栏（含底部章节进度条）显隐时同步给全局播放器，悬浮朗读框随之调整底距；
+  // 同时标记是否在章节页，非章节页隐藏「去朗读页 / 从本页读」
+  useEffect(() => {
+    player.setReaderChrome(active && chrome);
+    player.setOnReaderPage(active);
+  }, [active, chrome, player.setReaderChrome, player.setOnReaderPage]);
+  useEffect(() => () => {
+    player.setReaderChrome(false);
+    player.setOnReaderPage(false);
+  }, [player.setReaderChrome, player.setOnReaderPage]);
 
   // 朗读跟读：当前句所在段落滚出视野时才滚动（避免与用户手动滚动打架）
   useEffect(() => {
@@ -585,27 +577,18 @@ export default function Reader() {
           抬到 bottom-14，让开底部「上一章 · 进度 · 下一章」条（约 33px 高），否则设置钮下半截被压住 */}
       {chrome && (
         <div className="absolute bottom-14 right-1 z-30 hidden min-[501px]:flex min-[501px]:flex-col min-[501px]:items-end min-[501px]:gap-3 min-[900px]:right-auto min-[900px]:left-[calc(50%+320px)] min-[900px]:translate-x-[12px]">
-          <FloatTextBtn icon="listen" label="去朗读页" onClick={openListenPage} style={floatBtnStyle} />
-          <FloatTextBtn icon="play" label="从本页读" onClick={readFromHere} style={floatBtnStyle} />
           <FloatBtn icon="refresh" title="刷新本章" onClick={refreshCh} spinning={refreshing} style={floatBtnStyle} />
           <FloatBtn icon="speak" title={speaking ? "停止朗读" : "朗读"} onClick={toggleTts} active={speaking} style={floatBtnStyle} />
           <FloatBtn icon="settings" title="设置" onClick={() => setShowSettings(true)} style={floatBtnStyle} />
         </div>
       )}
 
-      {/* 手机左侧悬浮：缓存下载（bottom-36 让开左下角全局朗读悬浮球；详情 icon 已移到顶栏） */}
-      {chrome && (
-        <div className="absolute bottom-36 left-1 z-40 flex flex-col gap-3 min-[501px]:hidden">
-          <FloatBtn icon="download" title="缓存下载" onClick={cacheAll} style={floatBtnStyle} />
-        </div>
-      )}
-      {/* 手机右侧悬浮：去朗读页 / 从本页读 / 刷新 / 朗读 / 设置 */}
+      {/* 手机右侧悬浮：刷新 / 朗读 / 缓存下载 / 设置（下载在朗读下面、设置上面） */}
       {chrome && (
         <div className="absolute bottom-20 right-1 z-40 flex flex-col items-end gap-3 min-[501px]:hidden">
-          <FloatTextBtn icon="listen" label="去朗读页" onClick={openListenPage} style={floatBtnStyle} />
-          <FloatTextBtn icon="play" label="从本页读" onClick={readFromHere} style={floatBtnStyle} />
           <FloatBtn icon="refresh" title="刷新本章" onClick={refreshCh} spinning={refreshing} style={floatBtnStyle} />
           <FloatBtn icon="speak" title={speaking ? "停止朗读" : "朗读"} onClick={toggleTts} active={speaking} style={floatBtnStyle} />
+          <FloatBtn icon="download" title="缓存下载" onClick={cacheAll} style={floatBtnStyle} />
           <FloatBtn icon="settings" title="设置" onClick={() => setShowSettings(true)} style={floatBtnStyle} />
         </div>
       )}
