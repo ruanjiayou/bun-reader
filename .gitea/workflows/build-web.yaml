@@ -18,8 +18,8 @@ jobs:
 
       - name: 2. 安装依赖并打包
         run: |
-          bun install --frozen-lockfile
-          bun run build
+          bun install --cwd web --frozen-lockfile
+          bun run --cwd web vite build
 
       - name: 3. 发布静态产物到绿联云目录
         run: |
