@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Routes, Route, useNavigate } from "react-router-dom";
 import { api } from "./api";
 import { ActiveRedirect, PageLayers } from "./layers";
+import { PlayerOverlay, PlayerProvider } from "./player";
 import Auth from "./pages/Auth";
 import Shelf from "./pages/Shelf";
 import SourceList from "./pages/SourceList";
@@ -82,8 +83,12 @@ export default function App() {
     nav("/auth");
   };
   return (
-    <PageLayers>
-      <PageRoutes me={me} loading={loading} refresh={refresh} logout={logout} />
-    </PageLayers>
+    <PlayerProvider>
+      <PageLayers>
+        <PageRoutes me={me} loading={loading} refresh={refresh} logout={logout} />
+      </PageLayers>
+      {/* 全局朗读页：脱离 PageLayers，跨页续播、不受层栈转场影响 */}
+      <PlayerOverlay />
+    </PlayerProvider>
   );
 }

@@ -2,8 +2,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { api, fmtLatest } from "../api";
 import { useConfirm } from "../Confirm";
-import { holdAudioSession, releaseAudioSession } from "../tts-audio";
-import { useLayerActive, useBackTo } from "../layers";
+import { useBackTo } from "../layers";
+import { PRESETS, resolveTheme, splitSentences, usePlayer, voiceTag, dupVoiceNames } from "../player";
 
 interface ContentResp {
   idx: number;
@@ -12,43 +12,6 @@ interface ContentResp {
   isPlaceholder: boolean;
   cached: boolean;
 }
-type ThemeId = "dark" | "paper" | "star" | "green" | "gray";
-interface Prefs {
-  fontSize: number;
-  lineHeight: number;
-  theme: ThemeId;
-  rate?: number; // TTS 语速 0.5-1.5
-  voiceURI?: string; // TTS 发音人
-}
-interface ThemeSpec {
-  bg: string;
-  text: string;
-  sub: string;
-  dark: boolean;
-}
-
-const PRESETS: Record<Exclude<ThemeId, "custom">, { name: string; spec: ThemeSpec }> = {
-  dark: { name: "暗色", spec: { bg: "#171717", text: "#e5e5e5", sub: "rgba(229,229,229,.45)", dark: true } },
-  paper: { name: "羊皮纸", spec: { bg: "#f5efdc", text: "#3b3021", sub: "rgba(59,48,33,.55)", dark: false } },
-  star: { name: "星空蓝", spec: { bg: "#141f33", text: "#c7d3e8", sub: "rgba(199,211,232,.5)", dark: true } },
-  green: { name: "护眼绿", spec: { bg: "#cfe6cf", text: "#2b3a2c", sub: "rgba(43,58,44,.55)", dark: false } },
-  gray: { name: "柔和灰", spec: { bg: "#e4e4e1", text: "#3a3a3a", sub: "rgba(58,58,58,.55)", dark: false } },
-};
-
-// 主题：5 个预设；历史遗留的 custom/纯黑等已下线取值统一落到暗色
-const resolveTheme = (p: Prefs): ThemeSpec => {
-  return PRESETS[p.theme]?.spec ?? PRESETS.dark.spec;
-};
-
-const loadPrefs = (): Prefs => {
-  try {
-    const p = { fontSize: 18, lineHeight: 1.7, theme: "dark" as ThemeId, ...JSON.parse(localStorage.getItem("reader-prefs") ?? "{}") };
-    p.rate = Math.min(Math.max(p.rate ?? 1, 0.5), 1.5); // 语速范围收口 0.5-1.5
-    return p;
-  } catch {
-    return { fontSize: 18, lineHeight: 1.7, theme: "dark" as ThemeId };
-  }
-};
 
 // —— 线性图标（Feather 风格，currentColor 跟随文字色）——
 const ICONS: Record<string, React.ReactNode> = {
@@ -109,6 +72,20 @@ const ICONS: Record<string, React.ReactNode> = {
       <line x1="12" y1="15" x2="12" y2="3" />
     </>
   ),
+  info: (
+    <>
+      <circle cx="12" cy="12" r="10" />
+      <line x1="12" y1="16" x2="12" y2="12" />
+      <line x1="12" y1="8" x2="12.01" y2="8" />
+    </>
+  ),
+  listen: (
+    <>
+      <path d="M3 18v-6a9 9 0 0118 0v6" />
+      <path d="M21 19a2 2 0 01-2 2h-1a2 2 0 01-2-2v-3a2 2 0 012-2h3zM3 19a2 2 0 002 2h1a2 2 0 002-2v-3a2 2 0 00-2-2H3z" />
+    </>
+  ),
+  play: <polygon points="6 4 20 12 6 20 6 4" fill="currentColor" stroke="none" />,
 };
 const Icon = ({ name, size = 22 }: { name: string; size?: number }) => (
   <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
@@ -136,6 +113,18 @@ const FloatBtn = ({ icon, title, onClick, active, spinning, style }: { icon: str
     <span className={`block ${spinning ? "animate-spin" : ""}`}>
       <Icon name={icon} size={19} />
     </span>
+  </button>
+);
+// 带文字的悬浮胶囊钮（「去朗读页 / 从本页读」），同样带主题自适应半透明底色
+const FloatTextBtn = ({ icon, label, onClick, style }: { icon: string; label: string; onClick: () => void; style?: React.CSSProperties }) => (
+  <button
+    onClick={onClick}
+    title={label}
+    style={style}
+    className="flex items-center gap-1 rounded-full px-2.5 py-1.5 text-xs opacity-85 transition-opacity hover:opacity-100"
+  >
+    <Icon name={icon} size={16} />
+    <span>{label}</span>
   </button>
 );
 
@@ -173,28 +162,6 @@ const SheetClose = ({ onClose }: { onClose: () => void }) => {
 const CTRL = "rounded border px-3 py-1 text-sm leading-5";
 const ctrlStyle = { background: "rgba(0,0,0,.35)", borderColor: "rgba(255,255,255,.15)" };
 
-// 分句：按中文/西文句末标点切，标点与后置引号跟随前句（朗读与高亮都以句为单位）
-const SENT_RE = /[^。！？!?…]+[。！？!?…]*[”’"'」』）)]*/g;
-const splitSentences = (text: string): string[] => {
-  const out = (text.match(SENT_RE) ?? []).filter((s) => s.trim());
-  return out.length ? out : [text];
-};
-
-// 可选发音人：只要中文；排除 iOS 内置 Eloquence 系列（机械音明显，体验差）。
-// 用户在系统里另外下载的中文发音人（增强版/Siri 声音等）会随 voiceschanged 自动进入列表。
-const isZhVoice = (v: SpeechSynthesisVoice) => /^zh/i.test(v.lang) && !/eloquence/i.test(v.voiceURI);
-
-// 同名发音人的区分标签：系统里「婷婷」和「婷婷优化版」是两条不同音质的语音，但 name 可能相同，
-// 只有 voiceURI 不同（优化/高级版 URI 里带 enhanced/premium 等标识）——从 URI 提取标签给用户看
-const voiceTag = (v: SpeechSynthesisVoice): string => {
-  const uri = v.voiceURI.toLowerCase();
-  if (uri.includes("enhanced")) return "优化版";
-  if (uri.includes("premium")) return "高级版";
-  if (uri.includes("siri")) return "Siri";
-  if (uri.includes("compact") || uri.includes("ttsbundle")) return "标准版";
-  return uri.split(/[.:]/).filter(Boolean).pop() ?? v.voiceURI; // 兜底：URI 最后一段
-};
-
 // 阅读器：滚动模式；>500px 为 PC 布局（内容固定宽，左右紧贴工具栏），否则手机布局（顶栏+底栏+两侧悬浮钮）
 export default function Reader() {
   const { id, idx: idxParam } = useParams();
@@ -209,9 +176,9 @@ export default function Reader() {
   const [error, setError] = useState("");
   const [showToc, setShowToc] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
-  const [prefs, setPrefs] = useState<Prefs>(loadPrefs);
+  const player = usePlayer();
+  const { prefs, setPrefs, zhVoices, dupNames, voiceTag } = player;
   const [chrome, setChrome] = useState(false); // 阅读界面按钮/栏默认隐藏，点击正文切换显示
-  const [speaking, setSpeaking] = useState(false);
   const [toast, setToast] = useState("");
   const [tick, setTick] = useState(0); // 错误重试触发器
   // —— 换源面板：只列出拥有这本书的源 ——
@@ -229,15 +196,7 @@ export default function Reader() {
   const lastSent = useRef<{ idx: number; pct: number }>({ idx: -1, pct: -1 }); // 上次已上报的进度（去重用）
   const preloaded = useRef<Map<number, ContentResp>>(new Map());
   const firstLoad = useRef(true); // 只有首次进入阅读器才恢复上次进度，章节间跳转一律回到开头
-  const [voices, setVoices] = useState<SpeechSynthesisVoice[]>([]);
-  const [spoken, setSpoken] = useState<{ p: number; s: number } | null>(null); // 正在朗读的句子（段落下标 + 句下标）
   const paraRefs = useRef<(HTMLParagraphElement | null)[]>([]); // 段落节点：朗读从当前可视段落开始
-  const ttsStopped = useRef(false); // 用户停止 / 切章打断标志（避免 cancel 触发的 onend 继续往下读）
-  const autoNext = useRef(false); // 本章读完 → 自动续读下一章
-  // TTS 引擎卡死自愈（症状：点朗读一直没声音，刷新页面都救不回来，只有重启浏览器才行）
-  const curUtter = useRef<SpeechSynthesisUtterance | null>(null); // 持有当前 Utterance 防 GC（Chrome 旧 bug：被提前回收会无声且 onend 不触发）
-  const wdt = useRef<ReturnType<typeof setTimeout> | null>(null); // 起播/读句看门狗
-  const wdtRetried = useRef(false); // 引擎假死只自动重试一次，仍不行就提示重启浏览器
   const tapGuard = useRef(0); // 弹层关闭后 500ms 内：吞掉同一次点按穿透到下层元素的合成 click（见 closeSheet）
   // 弹层关闭统一入口：记录护栏时间戳。关闭导致弹层卸载后，部分浏览器会把这次点按的
   // 合成 click 重新定位到此刻位于同一坐标的下层元素（目录场景 = 正下方章节行 → 误跳章），
@@ -247,44 +206,10 @@ export default function Reader() {
     setter(false);
   };
 
-  // TTS 发音人列表（浏览器异步加载）
-  useEffect(() => {
-    if (!window.speechSynthesis) return;
-    const load = () => setVoices(window.speechSynthesis.getVoices());
-    load();
-    window.speechSynthesis.addEventListener("voiceschanged", load);
-    return () => window.speechSynthesis.removeEventListener("voiceschanged", load);
-  }, []);
-
-  // 只保留中文发音人（排除 Eloquence）；按 voiceURI 去重防系统返回完全相同的条目；
-  // 已保存的旧值不在列表时清掉，避免选中项对不上
-  const zhVoices = useMemo(() => {
-    const seen = new Set<string>();
-    return voices.filter((v) => isZhVoice(v) && !seen.has(v.voiceURI) && seen.add(v.voiceURI));
-  }, [voices]);
-  // 出现 ≥2 次的名字需要用 URI 标签区分（如「婷婷」与「婷婷优化版」）
-  const dupVoiceNames = useMemo(() => {
-    const count = new Map<string, number>();
-    zhVoices.forEach((v) => count.set(v.name, (count.get(v.name) ?? 0) + 1));
-    return new Set([...count].filter(([, n]) => n > 1).map(([name]) => name));
-  }, [zhVoices]);
-
-  // 朗读中每造一个 Utterance 都从这里实时读偏好——设置面板改语速/发音人，下一句立即生效
-  const prefsRef = useRef(prefs);
-  useEffect(() => {
-    prefsRef.current = prefs;
-  }, [prefs]);
-  const voicesRef = useRef<SpeechSynthesisVoice[]>([]);
-  useEffect(() => {
-    voicesRef.current = voices;
-  }, [voices]);
-  useEffect(() => {
-    if (!voices.length) return;
-    if (prefs.voiceURI && !zhVoices.some((v) => v.voiceURI === prefs.voiceURI)) setPrefs((p) => ({ ...p, voiceURI: undefined }));
-  }, [voices.length, zhVoices.length]);
-
-  useEffect(() => localStorage.setItem("reader-prefs", JSON.stringify(prefs)), [prefs]); // 设置持久化到浏览器
   const theme = resolveTheme(prefs);
+  // 全局播放会话同书同章时，用句级游标高亮当前句；跨页继续朗读时阅读器不打断
+  const speaking = player.isReading(bookId, idx) && player.playing;
+  const spoken = player.isReading(bookId, idx) ? player.spoken : null;
   // 正文段落：渲染与朗读共用同一份切片，索引一一对应（paraRefs[i] ↔ paras[i]）
   const paras = useMemo(() => (ch ? ch.content.split("\n").filter((p) => p.trim()) : []), [ch]);
   // 每段再切分句（朗读粒度 = 高亮粒度）
@@ -365,10 +290,7 @@ export default function Reader() {
         .catch((e) => alive && setError(e.message));
     return () => {
       alive = false;
-      ttsStopped.current = true; // 切章/卸载：打断朗读，且不让 onend 继续读旧章
-      resetTts(); // resume+cancel 复位，防引擎假死
-      setSpeaking(false);
-      setSpoken(null);
+      // 全局朗读播放器独立于阅读器路由，切章/离开不打断声音
     };
   }, [idx, bookId, tick]);
 
@@ -477,41 +399,6 @@ export default function Reader() {
     }
   };
 
-  // —— TTS：按句链式朗读 ——
-  const clearWatchdog = () => {
-    if (wdt.current) {
-      clearTimeout(wdt.current);
-      wdt.current = null;
-    }
-  };
-  // 引擎复位：先 resume 再 cancel——对 paused 状态的队列直接 cancel 无效，这是「卡住没声音」的常见成因
-  const resetTts = () => {
-    clearWatchdog();
-    curUtter.current = null;
-    const synth = window.speechSynthesis;
-    if (!synth) return;
-    try {
-      synth.resume();
-      synth.cancel();
-    } catch {}
-  };
-
-  const stopTts = () => {
-    ttsStopped.current = true;
-    resetTts();
-    releaseAudioSession(); // 停读就归还音频会话
-    setSpeaking(false);
-    setSpoken(null);
-  };
-
-  // 层栈保活后阅读器不再因跳转而卸载：失活要主动停朗读，否则声音会在上层页面继续播放。
-  // 恢复顶层时不自动续读，用户重新点「朗读」即可。
-  const active = useLayerActive();
-  useEffect(() => {
-    if (!active) stopTts();
-    // 只在 active 切换时跑一次（stopTts 会置 ttsStopped 并复位引擎，onend 不会续读旧章）
-  }, [active]);
-
   // 当前可视位置对应的段落下标（与底部细线同源：以滚动位置为准）
   const currentParaIndex = () => {
     const el = scrollRef.current;
@@ -523,87 +410,6 @@ export default function Reader() {
       if (p.getBoundingClientRect().bottom > viewTop) return i; // 第一个「还没被划过去」的段落
     }
     return Math.max(0, paras.length - 1);
-  };
-
-  // 从第 startP 段第 startS 句开始读（句粒度）；读完本章且有下一章 → 自动跳过去接着读。
-  // 语速/发音人在每句创建 Utterance 时从 prefsRef/voicesRef 实时取，设置改动下一句生效。
-  const speakFrom = (startP: number, startS = 0) => {
-    const synth = window.speechSynthesis;
-    if (!synth || !paras.length) return;
-    holdAudioSession(); // iOS：朗读期间把音频会话抬到 playback，静音开关打开也能外放
-    ttsStopped.current = false;
-    // 展平成句子队列：{p 段落下标, s 句下标, text}
-    const queue: { p: number; s: number; text: string }[] = [];
-    paraSents.forEach((ss, p) => ss.forEach((text, s) => queue.push({ p, s, text })));
-    let i = queue.findIndex((it) => it.p > startP || (it.p === startP && it.s >= startS));
-    if (i < 0) i = queue.length;
-    const speakNext = () => {
-      if (ttsStopped.current) return;
-      clearWatchdog();
-      if (i >= queue.length) {
-        setSpeaking(false);
-        setSpoken(null);
-        if (chapters.some((c) => c.idx === idx + 1)) {
-          autoNext.current = true; // 新章正文就绪后从第一段继续
-          // 会话先留着：续读发生在异步回调里，重新抢会话可能拿不到用户手势
-          nav(`/book/${bookId}/read/${idx + 1}`, { replace: true });
-        } else {
-          releaseAudioSession();
-          setToast("已读完本书最后一章");
-        }
-        return;
-      }
-      const cur = queue[i++];
-      setSpoken({ p: cur.p, s: cur.s }); // 高亮正在朗读的句子
-      const voice = voicesRef.current.filter(isZhVoice).find((v) => v.voiceURI === prefsRef.current.voiceURI) ?? null;
-      const u = new SpeechSynthesisUtterance(cur.text);
-      curUtter.current = u; // 持引用防 GC：utterance 被提前回收会无声且 onend 永不触发
-      u.lang = voice?.lang ?? "zh-CN";
-      if (voice) u.voice = voice;
-      u.rate = prefsRef.current.rate ?? 1;
-      u.onstart = () => {
-        clearWatchdog();
-        wdtRetried.current = false; // 引擎已恢复，后续仍可自愈重试
-        // 起播后兜底：onend 偶发不触发（Chrome/Safari 老毛病），按文本长度估时，超时自动放行下一句
-        wdt.current = setTimeout(() => {
-          if (ttsStopped.current) return;
-          resetTts();
-          speakNext();
-        }, Math.max(4000, cur.text.length * 600) / (prefsRef.current.rate ?? 1));
-      };
-      u.onend = () => {
-        if (ttsStopped.current) return;
-        clearWatchdog();
-        speakNext();
-      };
-      u.onerror = () => {
-        if (!ttsStopped.current) {
-          releaseAudioSession();
-          setSpeaking(false);
-          setSpoken(null);
-        }
-      };
-      synth.resume(); // 解除 paused 卡死；正常状态下无副作用
-      synth.speak(u);
-      // 起播看门狗：3s 内 onstart 没来 = 引擎假死（点了朗读一直没声音），cancel 后重试本句一次
-      wdt.current = setTimeout(() => {
-        if (ttsStopped.current) return;
-        if (wdtRetried.current) {
-          // 重试仍无声：引擎彻底假死，只能提示用户重启浏览器
-          releaseAudioSession();
-          setSpeaking(false);
-          setSpoken(null);
-          setToast("语音引擎无响应，请完全退出浏览器后重试");
-          return;
-        }
-        wdtRetried.current = true;
-        resetTts();
-        i--; // 回退当前句重试
-        speakNext();
-      }, 3000);
-    };
-    setSpeaking(true);
-    speakNext();
   };
 
   // 正文里当前选中的文字位置（段落下标 + 句下标）：选中即起点，「从这句开始朗读」
@@ -636,24 +442,32 @@ export default function Reader() {
     return { p, s: ss.length - 1 };
   };
 
-  const toggleTts = () => {
-    if (!window.speechSynthesis) return setToast("浏览器不支持语音合成");
-    if (speaking) return stopTts();
-    if (!ch) return;
-    const from = selectionStart(); // 有选中文本 → 从选中句开始；否则从当前可视位置开始
-    speakFrom(from?.p ?? currentParaIndex(), from?.s ?? 0);
+  // 当前朗读起点：优先正文选中句，否则当前可视段
+  const readerStart = () => {
+    const from = selectionStart();
+    return { startP: from?.p ?? currentParaIndex(), startS: from?.s ?? 0 };
   };
 
-  // 自动续读：新章正文就绪后从第一段接着读
-  useEffect(() => {
-    if (!ch || !autoNext.current) return;
-    autoNext.current = false;
-    const t = setTimeout(() => speakFrom(0), 250);
-    return () => clearTimeout(t);
-  }, [ch]);
+  // 原「朗读」icon：就地播放/暂停，不弹大页，阅读器内高亮跟读、左下角悬浮球可控
+  const toggleTts = () => {
+    if (!window.speechSynthesis) return setToast("浏览器不支持语音合成");
+    if (!ch) return;
+    if (player.isReading(bookId, idx)) return player.toggle();
+    void player.startFrom({ bookId, chapterIdx: idx, ...readerStart(), maximize: false });
+  };
 
-  // 离开阅读器：归还音频会话（章节切换不清，因为自动续读还要接着用）
-  useEffect(() => () => releaseAudioSession(), []);
+  // 「去朗读页」：打开最大化播放页；已有会话直接最大化，否则以当前章暂停就绪
+  const openListenPage = () => {
+    if (player.session) return player.openMax();
+    player.openMax({ bookId, chapterIdx: idx });
+  };
+
+  // 「从本页读」：从当前选中/可视句起播并打开最大化播放页
+  const readFromHere = () => {
+    if (!window.speechSynthesis) return setToast("浏览器不支持语音合成");
+    if (!ch) return;
+    void player.startFrom({ bookId, chapterIdx: idx, ...readerStart(), maximize: true });
+  };
 
   // 朗读跟读：当前句所在段落滚出视野时才滚动（避免与用户手动滚动打架）
   useEffect(() => {
@@ -750,6 +564,7 @@ export default function Reader() {
           </button>
           <NavItem icon="shelf" label="书架" onClick={() => backTo("/")} />
           <NavItem icon="globe" label="书源" onClick={openSources} />
+          <NavItem icon="info" label="详情" onClick={() => nav(`/book/${bookId}`)} />
           <NavItem icon="list" label="目录" onClick={() => setShowToc(true)} />
         </div>
       )}
@@ -761,6 +576,7 @@ export default function Reader() {
           <NavItem icon="back" label="返回" onClick={() => nav(-1)} />
           <NavItem icon="shelf" label="书架" onClick={() => backTo("/")} />
           <NavItem icon="globe" label="书源" onClick={openSources} />
+          <NavItem icon="info" label="详情" onClick={() => nav(`/book/${bookId}`)} />
           <NavItem icon="list" label="目录" onClick={() => setShowToc(true)} />
         </div>
       )}
@@ -769,23 +585,25 @@ export default function Reader() {
           抬到 bottom-14，让开底部「上一章 · 进度 · 下一章」条（约 33px 高），否则设置钮下半截被压住 */}
       {chrome && (
         <div className="absolute bottom-14 right-1 z-30 hidden min-[501px]:flex min-[501px]:flex-col min-[501px]:items-end min-[501px]:gap-3 min-[900px]:right-auto min-[900px]:left-[calc(50%+320px)] min-[900px]:translate-x-[12px]">
-          <FloatBtn icon="book" title="书籍详情" onClick={() => nav(`/book/${bookId}`)} style={floatBtnStyle} />
+          <FloatTextBtn icon="listen" label="去朗读页" onClick={openListenPage} style={floatBtnStyle} />
+          <FloatTextBtn icon="play" label="从本页读" onClick={readFromHere} style={floatBtnStyle} />
           <FloatBtn icon="refresh" title="刷新本章" onClick={refreshCh} spinning={refreshing} style={floatBtnStyle} />
           <FloatBtn icon="speak" title={speaking ? "停止朗读" : "朗读"} onClick={toggleTts} active={speaking} style={floatBtnStyle} />
           <FloatBtn icon="settings" title="设置" onClick={() => setShowSettings(true)} style={floatBtnStyle} />
         </div>
       )}
 
-      {/* 手机左侧悬浮：书籍详情 / 缓存下载（半透明底色，暗色主题下也看得清） */}
+      {/* 手机左侧悬浮：缓存下载（bottom-36 让开左下角全局朗读悬浮球；详情 icon 已移到顶栏） */}
       {chrome && (
-        <div className="absolute bottom-20 left-1 z-40 flex flex-col gap-3 min-[501px]:hidden">
-          <FloatBtn icon="book" title="书籍详情" onClick={() => nav(`/book/${bookId}`)} style={floatBtnStyle} />
+        <div className="absolute bottom-36 left-1 z-40 flex flex-col gap-3 min-[501px]:hidden">
           <FloatBtn icon="download" title="缓存下载" onClick={cacheAll} style={floatBtnStyle} />
         </div>
       )}
-      {/* 手机右侧悬浮：刷新 / 朗读 / 设置（设置入口在右侧按钮组，底栏不放） */}
+      {/* 手机右侧悬浮：去朗读页 / 从本页读 / 刷新 / 朗读 / 设置 */}
       {chrome && (
-        <div className="absolute bottom-20 right-1 z-40 flex flex-col gap-3 min-[501px]:hidden">
+        <div className="absolute bottom-20 right-1 z-40 flex flex-col items-end gap-3 min-[501px]:hidden">
+          <FloatTextBtn icon="listen" label="去朗读页" onClick={openListenPage} style={floatBtnStyle} />
+          <FloatTextBtn icon="play" label="从本页读" onClick={readFromHere} style={floatBtnStyle} />
           <FloatBtn icon="refresh" title="刷新本章" onClick={refreshCh} spinning={refreshing} style={floatBtnStyle} />
           <FloatBtn icon="speak" title={speaking ? "停止朗读" : "朗读"} onClick={toggleTts} active={speaking} style={floatBtnStyle} />
           <FloatBtn icon="settings" title="设置" onClick={() => setShowSettings(true)} style={floatBtnStyle} />
@@ -960,7 +778,7 @@ export default function Reader() {
                   {zhVoices.map((v) => (
                     <option key={v.voiceURI} value={v.voiceURI}>
                       {v.name}
-                      {dupVoiceNames.has(v.name) ? `（${voiceTag(v)}）` : ""}（{v.lang}）{v.localService ? "" : " · 在线"}
+                      {dupNames.has(v.name) ? `（${voiceTag(v)}）` : ""}（{v.lang}）{v.localService ? "" : " · 在线"}
                     </option>
                   ))}
                 </select>

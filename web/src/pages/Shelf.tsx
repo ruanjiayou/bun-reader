@@ -71,7 +71,7 @@ export default function Shelf({ me, onLogout }: { me: Me | null; onLogout: () =>
     return arr;
   }, [rows, tab, group]);
 
-  // 移出书架（右键 / 长按共用）；长按后要吞掉随之而来的 click，避免又跳详情页
+  // 移出书架（右键 / 长按共用）；长按后要吞掉随之而来的 click，避免又跳阅读器
   const removeBook = async (b: ShelfBook) => {
     const ok = await ask({
       title: `把《${b.name}》移出书架？`,
@@ -206,7 +206,8 @@ export default function Shelf({ me, onLogout }: { me: Me | null; onLogout: () =>
                 className="group relative cursor-pointer"
                 onClick={() => {
                   if (longPressRef.current) return; // 长按触发的移出后，吞掉本次 click
-                  nav(`/book/${b.id}`);
+                  // 点书直达阅读器：有进度续读，没读过从第 0 章开始；详情页从阅读器「详情」icon 进入
+                  nav(`/book/${b.id}/read/${b.progress?.chapterIdx ?? 0}`);
                 }}
                 onContextMenu={async (e) => {
                   e.preventDefault();

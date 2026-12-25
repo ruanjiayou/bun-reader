@@ -1,0 +1,28 @@
+name: 构建阅读静态文件
+
+on:
+  # push:
+  #  branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: bun-1.5
+    container:
+      image: oven/bun:1.5-debian
+      volumes:
+        - /volume1/static:/www
+    steps:
+      - name: 1. 拉取代码
+        uses: actions/checkout@v4
+
+      - name: 2. 安装依赖并打包
+        run: |
+          bun install --frozen-lockfile
+          bun run build
+
+      - name: 3. 发布静态产物到绿联云目录
+        run: |
+          mkdir -p /www/reader
+          rm -rf /www/reader/*
+          cp -r web/reader/* /www/reader/
